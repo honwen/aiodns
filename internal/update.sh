@@ -21,16 +21,17 @@
 #     changes it, the script prints the upstream diff as a porting guide
 #     and lets the build check decide whether manual work is needed.
 #
-# shellcheck disable=SC2015
 set -euo pipefail
 
 # cd to the repository root (the parent of this script's directory).
 cd "$(dirname "$0")/.."
 
+# Update this module independently of any enclosing Go workspace.
+export GOWORK=off
 readonly MODULE='github.com/AdguardTeam/dnsproxy'
 
 # SYNC_FILES lists the files mirrored verbatim from the upstream module.
-readonly SYNC_FILES='
+readonly -a SYNC_FILES=(
 	internal/dnsmsg/constructor.go
 	internal/middleware/constructor.go
 	internal/middleware/hosts.go
@@ -40,7 +41,7 @@ readonly SYNC_FILES='
 	internal/netutil/paths.go
 	internal/netutil/paths_unix.go
 	internal/netutil/paths_windows.go
-'
+)
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!!\033[0m %s\n' "$*" >&2; }
@@ -59,12 +60,12 @@ mod_dir() {
 	local ver="$1"
 	local dir
 
-	go mod download "${MODULE}@${ver}" 2>/dev/null \
-		|| die "cannot download ${MODULE}@${ver}"
+	go mod download "${MODULE}@${ver}" \
+		|| return 1
 
-	dir="$(go list -m -f '{{.Dir}}' "${MODULE}@${ver}")" \
-		|| die "cannot resolve ${MODULE}@${ver}"
-	[[ -d $dir ]] || die "module directory not found for ${MODULE}@${ver}"
+	dir="$(go list -mod=readonly -m -f '{{.Dir}}' "${MODULE}@${ver}")" \
+		|| return 1
+	[[ -d $dir ]] || return 1
 
 	printf '%s\n' "$dir"
 }
@@ -72,77 +73,133 @@ mod_dir() {
 # latest_version prints the latest release version of $MODULE, honouring the
 # module proxy configuration (GOPROXY) of the environment.
 latest_version() {
-	go list -m -f '{{.Version}}' "${MODULE}@latest" 2>/dev/null
+	go list -mod=readonly -m -f '{{.Version}}' "${MODULE}@latest"
 }
 
-old_ver="$(go list -m -f '{{.Version}}' "$MODULE")" \
-	|| die "cannot read current $MODULE version from go.mod"
+current_version() {
+	go list -mod=readonly -m -f '{{if not .Replace}}{{.Version}}{{end}}' "$MODULE"
+}
 
+# An exclusive backup directory doubles as a lock.  Save the working files,
+# including uncommitted edits, since go get and tidy can change both mod files.
+readonly backup=.dnsproxy-update
+readonly -a managed=(go.mod go.sum internal/cmd/const.go internal/README.md "${SYNC_FILES[@]}")
+restore=false
+
+cleanup() {
+	local status=$? f failed=false
+	trap - EXIT
+	trap '' HUP INT TERM
+	if [[ $restore == true ]]; then
+		warn "update failed, restoring original files"
+		for f in "${managed[@]}"; do
+			if [[ -f $backup/$f ]]; then
+				mv -f "$backup/$f" "$f" || failed=true
+			else
+				rm -f "$f" || failed=true
+			fi
+		done
+		if [[ $failed == true ]]; then
+			die "restore incomplete, remaining backups are in $backup"
+		fi
+	fi
+	rm -rf "$backup"
+	exit "$status"
+}
+
+[[ $# -le 1 ]] || die "usage: $0 [version]"
 new_ver="${1:-}"
-if [[ -z $new_ver ]]; then
+if (( $# == 0 )); then
 	log "resolving latest ${MODULE} version from the module proxy"
 	new_ver="$(latest_version)" || die "cannot resolve latest version; pass it explicitly"
 	[[ -n $new_ver ]] || die "cannot resolve latest version; pass it explicitly"
 fi
 [[ $new_ver == v* ]] || new_ver="v${new_ver}"
+[[ $new_ver =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+	|| die "invalid dnsproxy release: $new_ver (expected vX.Y.Z)"
+
+mkdir -m 700 "$backup" || die "check for a running update or leftover backups in $backup"
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for f in "${managed[@]}"; do
+	[[ ! -L $f && ( ! -e $f || -f $f ) ]] || die "expected a regular file: $f"
+	if [[ -f $f ]]; then
+		mkdir -p "$backup/$(dirname "$f")"
+		cp -p "$f" "$backup/$f"
+	fi
+done
+restore=true
+
+old_ver="$(current_version)"
+[[ -n $old_ver ]] || die "cannot sync a replaced $MODULE dependency"
 
 log "current: ${old_ver}  target: ${new_ver}"
 if [[ $old_ver == "$new_ver" ]]; then
 	log "already at ${new_ver}; re-syncing files anyway"
 fi
 
-new_dir="$(mod_dir "$new_ver")"
+new_dir="$(mod_dir "$new_ver")" || die "cannot resolve ${MODULE}@${new_ver}"
 log "upstream source: ${new_dir}"
 
 # 1. Mirror the verbatim file set.
-for f in $SYNC_FILES; do
-	[[ -f ${new_dir}/${f} ]] || die "upstream file missing: ${f} (update SYNC_FILES)"
+for f in "${SYNC_FILES[@]}"; do
+	[[ -f $new_dir/$f ]] || die "upstream file missing: ${f} (update SYNC_FILES)"
+done
+for f in "${SYNC_FILES[@]}"; do
 	mkdir -p "$(dirname "$f")"
-	cp "${new_dir}/${f}" "$f"
-	# Module cache files are read-only.
-	chmod u+w "$f"
-	# Rewrite cross-internal imports if upstream ever adds them.
-	if grep -q 'github.com/AdguardTeam/dnsproxy/internal/' "$f"; then
-		sed -i 's|github.com/AdguardTeam/dnsproxy/internal/|github.com/honwen/aiodns/internal/|g' "$f"
-		warn "rewrote internal imports in ${f}; verify the result"
+	sed 's|github\.com/AdguardTeam/dnsproxy/internal/|github.com/honwen/aiodns/internal/|g' \
+		"$new_dir/$f" > "$f"
+	if ! cmp -s "$new_dir/$f" "$f"; then
+		warn "rewrote internal imports in ${f}, verify the result"
 	fi
 done
-log "synced $(echo "$SYNC_FILES" | wc -w) verbatim files"
+log "synced ${#SYNC_FILES[@]} files"
 
 # 2. Stamp the tracked upstream version.
-sed -i "s/^\(	Version = \)\"[^\"]*\"/\1\"${new_ver}\"/" internal/cmd/const.go
-grep -q "\"${new_ver}\"" internal/cmd/const.go \
+# Read from the snapshots so these edits work with both BSD and GNU sed.
+sed -E "s/^([[:space:]]*Version = )\"[^\"]*\"/\1\"${new_ver}\"/" \
+	"$backup/internal/cmd/const.go" > internal/cmd/const.go
+grep -Fq "Version = \"${new_ver}\"" internal/cmd/const.go \
 	|| die "failed to stamp version into internal/cmd/const.go"
-# internal/README.md points at the upstream tree and shows the sync command;
-# both carry the version.  Upstream links may use /tree/ or /blob/.
-sed -i -E "s,dnsproxy/(tree|blob)/[^/]*/internal,dnsproxy/tree/${new_ver}/internal," internal/README.md
-sed -i -E "s,(update\.sh )v[0-9]+\.[0-9]+\.[0-9]+,\1${new_ver}," internal/README.md
-grep -q "dnsproxy/tree/${new_ver}/internal" internal/README.md \
-	|| warn "internal/README.md not stamped with ${new_ver}; check its upstream link"
+
+sed -E -e "s,dnsproxy/(tree|blob)/[^/]*/internal,dnsproxy/tree/${new_ver}/internal," \
+	-e "s|^(\./internal/update\.sh )v[^[:space:]]+|\1${new_ver}|" \
+	"$backup/internal/README.md" > internal/README.md
+if ! grep -Fq "dnsproxy/tree/${new_ver}/internal" internal/README.md ||
+	! grep -Fxq "./internal/update.sh ${new_ver}" internal/README.md; then
+	die "failed to stamp version into internal/README.md"
+fi
 
 # 3. Bump the dependency and tidy.
 log "go get ${MODULE}@${new_ver}"
 go get "${MODULE}@${new_ver}"
 go mod tidy
+actual_ver="$(current_version)"
+[[ $actual_ver == "$new_ver" ]] || die "expected ${MODULE}@${new_ver}, got ${actual_ver}"
 
 # 4. Verify.  On failure, print the upstream changes in the adapted
 #    internal/cmd package as a porting guide.
-if ! go build ./...; then
+if ! go build -mod=readonly ./...; then
 	warn "build broken after upgrade to ${new_ver}!"
-	warn "internal/cmd is an adapted fork; upstream changes since ${old_ver}:"
-	old_dir="$(mod_dir "$old_ver")"
-	diff -ru "${old_dir}/internal/cmd" "${new_dir}/internal/cmd" || true
-	die  "port the upstream changes above into internal/cmd, then re-run the build"
+	if [[ $old_ver != "$new_ver" ]] && old_dir="$(mod_dir "$old_ver")"; then
+		warn "internal/cmd is an adapted fork; upstream changes since ${old_ver}:"
+		diff -ru "${old_dir}/internal/cmd" "${new_dir}/internal/cmd" || true
+	fi
+	die "check the adapted internal/cmd package, then re-run the update"
 fi
-go vet ./...
-gofmt -l . | grep . && die "gofmt issues found"
-log "build, vet, gofmt: OK"
+go vet -mod=readonly ./...
+go test -mod=readonly ./...
+goroot="$(go env GOROOT)"
+unformatted="$("$goroot/bin/gofmt" -l ./*.go internal)" || die "gofmt failed"
+[[ -z $unformatted ]] || die "gofmt issues found: $unformatted"
+log "build, vet, test, gofmt: OK"
 
 # 5. FYI: upstream changes in the adapted package (may contain optional
 #    features worth porting).  Note that diff exits 1 on differences, so it
 #    must stay in an if condition to survive "set -e".
-if [[ $old_ver != "$new_ver" ]]; then
-	old_dir="$(mod_dir "$old_ver")"
+if [[ $old_ver != "$new_ver" ]] && old_dir="$(mod_dir "$old_ver")"; then
 	if ! diff -rq "${old_dir}/internal/cmd" "${new_dir}/internal/cmd" >/dev/null 2>&1; then
 		log "upstream internal/cmd changed ${old_ver} -> ${new_ver};"
 		log "review with:  diff -ru '${old_dir}/internal/cmd' '${new_dir}/internal/cmd'"
@@ -150,9 +207,12 @@ if [[ $old_ver != "$new_ver" ]]; then
 fi
 
 # 6. Remind about the Docker base image if the go directive moved.
-if git diff go.mod | grep -q '^+go '; then
-	go_ver="$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' go.mod)"
-	warn "go directive changed; check 'FROM golang:${go_ver}' in Dockerfile"
+go_ver="$(sed -nE 's/^go ([0-9]+\.[0-9]+).*/\1/p' go.mod)"
+if ! grep -Fq "FROM golang:${go_ver} " Dockerfile; then
+	warn "check 'FROM golang:${go_ver}' in Dockerfile"
 fi
-
+if [[ -d vendor ]]; then
+	warn "run 'go mod vendor' to refresh the local vendor directory"
+fi
+restore=false
 log "done: ${MODULE} ${old_ver} -> ${new_ver}"

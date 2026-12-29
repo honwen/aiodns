@@ -20,7 +20,8 @@ import (
 	"github.com/AdguardTeam/golibs/logutil/slogutil"
 	"github.com/AdguardTeam/golibs/netutil"
 	"github.com/AdguardTeam/golibs/osutil"
-
+	"github.com/AdguardTeam/golibs/validate"
+	"github.com/c2h5oh/datasize"
 	"gopkg.in/yaml.v3"
 
 	// TODO(internal):  Move to AdguardTeam/golibs.
@@ -82,11 +83,17 @@ func createProxyConfig(
 		}
 	}
 
+	err = validate.NotNegative("cache-size", conf.CacheSizeBytes)
+	if conf.Cache && err != nil {
+		// Don't wrap the error because it's informative enough as is.
+		return nil, err
+	}
+
 	proxyConf = &proxy.Config{
 		Logger: l.With(slogutil.KeyPrefix, proxy.LogPrefix),
 
 		CacheEnabled:             conf.Cache,
-		CacheSizeBytes:           conf.CacheSizeBytes,
+		CacheSizeBytes:           datasize.ByteSize(conf.CacheSizeBytes),
 		CacheMinTTL:              conf.CacheMinTTL,
 		CacheMaxTTL:              conf.CacheMaxTTL,
 		CacheOptimisticAnswerTTL: time.Duration(conf.OptimisticAnswerTTL),
